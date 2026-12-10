@@ -15,7 +15,7 @@ import (
 
 // cacheVersion is the stored parser output, not just the struct shape.
 // Cached files are not reread unless their size or mtime changes, so bump this when a parser starts producing different sessions; OpenCache drops the table.
-const cacheVersion = 3
+const cacheVersion = 4
 
 // Cache is a derived index of parsed sessions. Transcript bodies stay in the
 // files Claude, pi, and Codex already write. The database is disposable:
@@ -29,7 +29,14 @@ type cacheRow struct {
 	size    int64
 	mtime   int64
 	session session.Session
+	state   []byte
 }
+
+// ResumableParse parses f, continuing from the state it returned for the same
+// path last time. prev is nil on a first parse or when no state was kept. The
+// parser owns the state's format and must check that it still fits the file.
+// A nil state is stored as none.
+type ResumableParse func(f TranscriptFile, prev []byte) (s session.Session, state []byte, ok bool)
 
 // DefaultCachePath is the disposable index of parsed sessions.
 // Linux: ~/.cache/ai-dash/sessions.db. macOS: ~/Library/Caches/ai-dash/sessions.db.
@@ -88,7 +95,8 @@ func (c *Cache) migrate() error {
 			tool TEXT NOT NULL,
 			size_bytes INTEGER NOT NULL,
 			mtime_ns INTEGER NOT NULL,
-			session_json TEXT NOT NULL
+			session_json TEXT NOT NULL,
+			parse_state BLOB
 		) STRICT
 	`)
 	if err != nil {
@@ -108,6 +116,26 @@ func (c *Cache) Sessions(
 	parse func(TranscriptFile) (session.Session, bool),
 	refreshStatus func(*session.Session, time.Time),
 ) []session.Session {
+	return c.ResumableSessions(
+		tool,
+		files,
+		func(f TranscriptFile, _ []byte) (session.Session, []byte, bool) {
+			s, ok := parse(f)
+			return s, nil, ok
+		},
+		refreshStatus,
+	)
+}
+
+// ResumableSessions is Sessions for parsers that can pick up a changed file
+// where they left off, so a transcript that only grew is not read again from
+// the start.
+func (c *Cache) ResumableSessions(
+	tool string,
+	files []TranscriptFile,
+	parse ResumableParse,
+	refreshStatus func(*session.Session, time.Time),
+) []session.Session {
 	var cached map[string]cacheRow
 	if c != nil {
 		cached, _ = c.load(tool)
@@ -117,7 +145,8 @@ func (c *Cache) Sessions(
 	var upserts []cacheRow
 	for _, f := range files {
 		mtime := f.ModTime.UnixNano()
-		if hit, ok := cached[f.Path]; ok && hit.size == f.Size && hit.mtime == mtime {
+		hit, stale := cached[f.Path]
+		if stale && hit.size == f.Size && hit.mtime == mtime {
 			s := hit.session
 			if refreshStatus != nil {
 				refreshStatus(&s, f.ModTime)
@@ -126,7 +155,11 @@ func (c *Cache) Sessions(
 			delete(cached, f.Path)
 			continue
 		}
-		s, ok := parse(f)
+		var prev []byte
+		if stale {
+			prev, _ = c.loadState(tool, f.Path)
+		}
+		s, state, ok := parse(f, prev)
 		if !ok {
 			continue
 		}
@@ -136,6 +169,7 @@ func (c *Cache) Sessions(
 			size:    f.Size,
 			mtime:   mtime,
 			session: s,
+			state:   state,
 		})
 		delete(cached, f.Path)
 	}
@@ -148,6 +182,17 @@ func (c *Cache) Sessions(
 	}
 	_ = c.save(tool, upserts, deleted)
 	return out
+}
+
+// loadState is kept out of load: resume state can be large, and only files
+// that changed need it.
+func (c *Cache) loadState(tool, path string) ([]byte, error) {
+	var state []byte
+	err := c.db.QueryRow(
+		`SELECT parse_state FROM transcripts WHERE tool = ? AND path = ?`,
+		tool, path,
+	).Scan(&state)
+	return state, err
 }
 
 func (c *Cache) load(tool string) (map[string]cacheRow, error) {
@@ -191,9 +236,10 @@ func (c *Cache) save(tool string, upserts []cacheRow, deleted []string) error {
 			return err
 		}
 		if _, err := tx.Exec(
-			`INSERT OR REPLACE INTO transcripts (path, tool, size_bytes, mtime_ns, session_json)
-			 VALUES (?, ?, ?, ?, ?)`,
-			item.path, tool, item.size, item.mtime, string(raw),
+			`INSERT OR REPLACE INTO transcripts
+			 (path, tool, size_bytes, mtime_ns, session_json, parse_state)
+			 VALUES (?, ?, ?, ?, ?, ?)`,
+			item.path, tool, item.size, item.mtime, string(raw), item.state,
 		); err != nil {
 			return err
 		}

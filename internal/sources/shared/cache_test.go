@@ -3,6 +3,7 @@ package shared
 import (
 	"database/sql"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -180,4 +181,26 @@ func mustOpen(t *testing.T, path string) *Cache {
 		t.Fatal(err)
 	}
 	return c
+}
+
+func TestResumableSessionsHandsBackStoredState(t *testing.T) {
+	c := openTestCache(t)
+	file := TranscriptFile{Path: "/tmp/a.jsonl", Size: 10, ModTime: time.Unix(100, 0)}
+	var seen [][]byte
+	parse := func(f TranscriptFile, prev []byte) (session.Session, []byte, bool) {
+		seen = append(seen, prev)
+		return session.Session{ID: "s1"}, []byte("read to " + strconv.FormatInt(f.Size, 10)), true
+	}
+
+	c.ResumableSessions("claude", []TranscriptFile{file}, parse, nil)
+	c.ResumableSessions("claude", []TranscriptFile{file}, parse, nil)
+	file.Size = 20
+	c.ResumableSessions("claude", []TranscriptFile{file}, parse, nil)
+
+	if len(seen) != 2 {
+		t.Fatalf("parses = %d, want 2: first scan and the change", len(seen))
+	}
+	if seen[0] != nil || string(seen[1]) != "read to 10" {
+		t.Fatalf("states handed to parse = %q", seen)
+	}
 }
