@@ -38,9 +38,13 @@ func TestDiscoverFindsTranscriptSessions(t *testing.T) {
 
 func TestImportTranscriptSessionsBuildsDiscoveredSession(t *testing.T) {
 	modTime := time.Date(2026, 3, 29, 12, 0, 0, 0, time.UTC)
+	path := filepath.Join(t.TempDir(), "transcript.jsonl")
+	if err := os.WriteFile(path, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
 	transcripts := []shared.TranscriptFile{{
 		Tool:    "claude",
-		Path:    "/tmp/transcript.jsonl",
+		Path:    path,
 		Project: "demo",
 		ModTime: modTime,
 	}}
@@ -49,12 +53,17 @@ func TestImportTranscriptSessionsBuildsDiscoveredSession(t *testing.T) {
 	if len(sessions) != 1 {
 		t.Fatalf("expected 1 session, got %d", len(sessions))
 	}
-	if sessions[0].TranscriptPath != "/tmp/transcript.jsonl" || sessions[0].StartedAt != modTime {
+	if sessions[0].TranscriptPath != path || sessions[0].StartedAt != modTime {
 		t.Fatalf("unexpected session: %#v", sessions[0])
 	}
 	if sessions[0].ID != "transcript" {
 		t.Fatalf("expected transcript id from filename, got %#v", sessions[0])
 	}
+}
+
+func parseClaudeTranscript(transcript shared.TranscriptFile) session.Session {
+	s, _, _ := resumeClaudeTranscript(transcript, nil, false)
+	return s
 }
 
 func TestParseClaudeTranscriptFromFixture(t *testing.T) {

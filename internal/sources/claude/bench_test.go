@@ -30,7 +30,6 @@ func benchTranscriptBytes() int64 {
 func syntheticTurn(w *bufio.Writer, turn int, resultBytes int) error {
 	ts := time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC).Add(time.Duration(turn) * time.Second)
 	base := map[string]any{
-		"parentUuid":  fmt.Sprintf("uuid-%d-p", turn),
 		"isSidechain": false,
 		"userType":    "external",
 		"cwd":         "/tmp/demo",
@@ -39,12 +38,20 @@ func syntheticTurn(w *bufio.Writer, turn int, resultBytes int) error {
 		"gitBranch":   "main",
 		"slug":        "bench-session",
 	}
-	line := func(fields map[string]any) error {
+	line := func(i int, fields map[string]any) error {
 		for k, v := range base {
 			fields[k] = v
 		}
 		fields["timestamp"] = ts.Format(time.RFC3339Nano)
-		fields["uuid"] = fmt.Sprintf("uuid-%d-%d", turn, len(fields))
+		fields["uuid"] = fmt.Sprintf("uuid-%d-%d", turn, i)
+		switch {
+		case i > 0:
+			fields["parentUuid"] = fmt.Sprintf("uuid-%d-%d", turn, i-1)
+		case turn > 0:
+			fields["parentUuid"] = fmt.Sprintf("uuid-%d-3", turn-1)
+		default:
+			fields["parentUuid"] = nil
+		}
 		raw, err := json.Marshal(fields)
 		if err != nil {
 			return err
@@ -90,8 +97,8 @@ func syntheticTurn(w *bufio.Writer, turn int, resultBytes int) error {
 			"toolUseResult": map[string]any{"stdout": result, "stderr": "", "interrupted": false},
 		},
 	}
-	for _, l := range lines {
-		if err := line(l); err != nil {
+	for i, l := range lines {
+		if err := line(i, l); err != nil {
 			return err
 		}
 	}

@@ -32,10 +32,8 @@ type cacheRow struct {
 	state   []byte
 }
 
-// ResumableParse parses f, continuing from the state it returned for the same
-// path last time. prev is nil on a first parse or when no state was kept. The
+// ResumableParse gets the previous checkpoint only when a file grew. The
 // parser owns the state's format and must check that it still fits the file.
-// A nil state is stored as none.
 type ResumableParse func(f TranscriptFile, prev []byte) (s session.Session, state []byte, ok bool)
 
 // DefaultCachePath is the disposable index of parsed sessions.
@@ -116,7 +114,7 @@ func (c *Cache) Sessions(
 	parse func(TranscriptFile) (session.Session, bool),
 	refreshStatus func(*session.Session, time.Time),
 ) []session.Session {
-	return c.ResumableSessions(
+	return c.sessions(
 		tool,
 		files,
 		func(f TranscriptFile, _ []byte) (session.Session, []byte, bool) {
@@ -124,6 +122,7 @@ func (c *Cache) Sessions(
 			return s, nil, ok
 		},
 		refreshStatus,
+		false,
 	)
 }
 
@@ -136,6 +135,16 @@ func (c *Cache) ResumableSessions(
 	parse ResumableParse,
 	refreshStatus func(*session.Session, time.Time),
 ) []session.Session {
+	return c.sessions(tool, files, parse, refreshStatus, true)
+}
+
+func (c *Cache) sessions(
+	tool string,
+	files []TranscriptFile,
+	parse ResumableParse,
+	refreshStatus func(*session.Session, time.Time),
+	resumable bool,
+) []session.Session {
 	var cached map[string]cacheRow
 	if c != nil {
 		cached, _ = c.load(tool)
@@ -145,9 +154,9 @@ func (c *Cache) ResumableSessions(
 	var upserts []cacheRow
 	for _, f := range files {
 		mtime := f.ModTime.UnixNano()
-		hit, stale := cached[f.Path]
-		if stale && hit.size == f.Size && hit.mtime == mtime {
-			s := hit.session
+		row, found := cached[f.Path]
+		if found && row.size == f.Size && row.mtime == mtime {
+			s := row.session
 			if refreshStatus != nil {
 				refreshStatus(&s, f.ModTime)
 			}
@@ -156,7 +165,7 @@ func (c *Cache) ResumableSessions(
 			continue
 		}
 		var prev []byte
-		if stale {
+		if resumable && found && f.Size > row.size {
 			prev, _ = c.loadState(tool, f.Path)
 		}
 		s, state, ok := parse(f, prev)

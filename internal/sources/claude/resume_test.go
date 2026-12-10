@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/adinhodovic/ai-dash/internal/session"
 	"github.com/adinhodovic/ai-dash/internal/sources/shared"
@@ -100,7 +101,7 @@ func (f *resumeFixture) cold() session.Session {
 // resumeState is what the next poll would pick up from.
 func (f *resumeFixture) resumeState() transcriptState {
 	f.t.Helper()
-	_, raw := resumeClaudeTranscript(f.files()[0], nil)
+	_, raw, _ := resumeClaudeTranscript(f.files()[0], nil, true)
 	var st transcriptState
 	if err := json.Unmarshal(raw, &st); err != nil {
 		f.t.Fatalf("resume state: %v", err)
@@ -119,8 +120,7 @@ func assertSameSession(t *testing.T, got, want session.Session) {
 
 func TestResumeMatchesFullParseAsTranscriptGrows(t *testing.T) {
 	f := newResumeFixture(t)
-	// More messages than stored state keeps usage for, so some are folded.
-	f.appendTurns(resumeUsageWindow + 10)
+	f.appendTurns(5)
 	for range 4 {
 		assertSameSession(t, f.poll(), f.cold())
 		f.appendTurns(2)
@@ -131,8 +131,21 @@ func TestResumeMatchesFullParseAsTranscriptGrows(t *testing.T) {
 	if want := f.turn * 250; got.TokensOut != want {
 		t.Fatalf("TokensOut = %d, want %d", got.TokensOut, want)
 	}
-	if kept := len(f.resumeState().Usage); kept != resumeUsageWindow {
-		t.Fatalf("state keeps usage for %d messages, want %d", kept, resumeUsageWindow)
+}
+
+func TestResumePreservesUsageForOldAndAnonymousMessages(t *testing.T) {
+	f := newResumeFixture(t)
+	f.appendTurns(65)
+	anonymous := `{"type":"assistant","message":{"usage":{"output_tokens":5}}}` + "\n"
+	f.appendRaw(strings.Repeat(anonymous, 65))
+	first := f.poll()
+
+	f.appendRaw(anonymous +
+		`{"type":"assistant","message":{"id":"msg_00000000","usage":{"output_tokens":257}}}` + "\n")
+	got := f.poll()
+	assertSameSession(t, got, f.cold())
+	if want := first.TokensOut + 5 + 7; got.TokensOut != want {
+		t.Fatalf("TokensOut = %d, want %d", got.TokensOut, want)
 	}
 }
 
@@ -148,6 +161,9 @@ func TestResumeReadsOnlyAppendedLines(t *testing.T) {
 		t.Fatal(err)
 	}
 	at := headBytes + bytes.Index(body[headBytes:], []byte(`"timestamp":"2026-`))
+	if at < headBytes {
+		t.Fatal("fixture is missing a timestamp beyond the fingerprinted head")
+	}
 	copy(body[at:], `"timestamp":"2025-`)
 	if err := os.WriteFile(f.path, body, 0o644); err != nil {
 		t.Fatal(err)
@@ -160,6 +176,51 @@ func TestResumeReadsOnlyAppendedLines(t *testing.T) {
 	}
 	if cold := f.cold(); cold.StartedAt.Year() != 2025 {
 		t.Fatalf("cold StartedAt = %v, want the backdated line", cold.StartedAt)
+	}
+}
+
+func TestResumeRereadsSameSizeRewrite(t *testing.T) {
+	f := newResumeFixture(t)
+	f.appendTurns(4)
+	line := `{"type":"assistant","message":{"usage":{"output_tokens":5}}}` + "\n"
+	f.appendRaw(line)
+	before := f.files()[0]
+	f.poll()
+
+	file, err := os.OpenFile(f.path, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	offset := before.Size - int64(len(line)) + int64(strings.LastIndex(line, "5"))
+	_, writeErr := file.WriteAt([]byte("9"), offset)
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if writeErr != nil {
+		t.Fatal(writeErr)
+	}
+	now := before.ModTime.Add(time.Second)
+	if err := os.Chtimes(f.path, now, now); err != nil {
+		t.Fatal(err)
+	}
+	got := f.poll()
+	assertSameSession(t, got, f.cold())
+	if got.TokensOut != 4*250+9 {
+		t.Fatalf("TokensOut = %d, want the rewritten usage", got.TokensOut)
+	}
+}
+
+func TestImportSkipsTranscriptThatDisappearedAfterDiscovery(t *testing.T) {
+	f := newResumeFixture(t)
+	f.appendTurns(1)
+	files := f.files()
+	if err := os.Remove(f.path); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if got := importTranscriptSessions(f.cache, files); len(got) != 0 {
+			t.Fatalf("imported a transcript that no longer exists: %#v", got)
+		}
 	}
 }
 
@@ -242,10 +303,12 @@ func TestParseSkipsOverlongLineAndContinues(t *testing.T) {
 	t.Cleanup(func() { maxLineBytes = prev })
 
 	path := filepath.Join(t.TempDir(), "long.jsonl")
+	prompt := `{"type":"user","message":{"role":"user","content":"hello"}}`
+	toolResult := `{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"`
 	body := strings.Join([]string{
-		`{"type":"user","message":{"role":"user","content":"hello"}}`,
-		`{"type":"user","message":{"role":"user","content":[{"type":"tool_result",` +
-			`"content":"` + strings.Repeat("x", 4<<10) + `"}]}}`,
+		prompt + strings.Repeat(" ", maxLineBytes-len(prompt)),
+		toolResult + strings.Repeat("x", 4<<10) + `"}]}}`,
+		toolResult + strings.Repeat("x", 128<<10) + `"}]}}`,
 		`{"type":"assistant","message":{"id":"m1","role":"assistant",` +
 			`"stop_reason":"end_turn","usage":{"output_tokens":5}}}`,
 	}, "\n") + "\n"
@@ -253,6 +316,9 @@ func TestParseSkipsOverlongLineAndContinues(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := parseClaudeTranscript(shared.TranscriptFile{Path: path})
+	if s.Summary != "hello" {
+		t.Fatalf("Summary = %q, want the line exactly at the limit parsed", s.Summary)
+	}
 	if s.TokensOut != 5 || s.Meta["stop_reason"] != "end_turn" {
 		t.Fatalf("TokensOut=%d stop_reason=%q, want the line after the long one read",
 			s.TokensOut, s.Meta["stop_reason"])
