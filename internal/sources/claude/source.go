@@ -3,10 +3,12 @@ package claude
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
+	"hash/fnv"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 
@@ -94,23 +96,19 @@ func (Source) UserPrompts(s session.Session) ([]string, error) {
 	defer func() { _ = file.Close() }()
 
 	scanner := bufio.NewScanner(file)
-	buf := make([]byte, 0, 64*1024)
-	scanner.Buffer(buf, 2*1024*1024)
+	scanner.Buffer(make([]byte, 0, 64<<10), 2<<20)
 	var prompts []string
 	for scanner.Scan() {
+		raw := scanner.Bytes()
 		var line claudeLine
-		if err := json.Unmarshal(scanner.Bytes(), &line); err != nil {
+		if json.Unmarshal(raw, &line) != nil || line.Type != "user" ||
+			line.IsMeta || line.Message == nil || line.Message.Role != "user" {
 			continue
 		}
-		if line.Type != "user" || line.IsMeta || line.Message == nil ||
-			line.Message.Role != "user" {
-			continue
+		text := messageText(raw)
+		if text != "" && !strings.HasPrefix(text, "<") && !strings.HasPrefix(text, "Caveat:") {
+			prompts = append(prompts, text)
 		}
-		text := extractTextContent(line.Message.Content)
-		if text == "" || strings.HasPrefix(text, "<") || strings.HasPrefix(text, "Caveat:") {
-			continue
-		}
-		prompts = append(prompts, text)
 	}
 	return prompts, scanner.Err()
 }
@@ -200,9 +198,16 @@ type claudeLine struct {
 		ID         string       `json:"id"`
 		Role       string       `json:"role"`
 		Model      string       `json:"model"`
-		Content    any          `json:"content"`
 		StopReason string       `json:"stop_reason"`
 		Usage      *claudeUsage `json:"usage"`
+	} `json:"message"`
+}
+
+// claudeContentLine is the part of a line that holds message text. It is kept
+// apart from claudeLine so the common path never decodes tool results.
+type claudeContentLine struct {
+	Message struct {
+		Content any `json:"content"`
 	} `json:"message"`
 }
 
@@ -224,19 +229,18 @@ func importTranscriptSessions(
 	transcripts []shared.TranscriptFile,
 ) []session.Session {
 	gitRootCache := map[string]string{}
-	return cache.Sessions(
+	return cache.ResumableSessions(
 		"claude",
 		transcripts,
-		func(f shared.TranscriptFile) (session.Session, bool) {
-			s := parseClaudeTranscript(f)
+		func(f shared.TranscriptFile, prev []byte) (session.Session, []byte, bool) {
+			s, state, ok := resumeClaudeTranscript(f, prev, cache != nil)
 			if s.Repo != "" {
 				s.Project = resolveProjectRoot(s.Repo, gitRootCache)
 			}
-			return s, true
+			return s, state, ok
 		}, refreshClaudeStatus)
 }
 
-// refreshClaudeStatus needs no nil check: parseClaudeTranscript always sets Meta["current_state_source"], so Meta survives the cache's JSON round-trip.
 func refreshClaudeStatus(s *session.Session, modTime time.Time) {
 	applyClaudeStatus(s, s.Meta["stop_reason"], modTime)
 }
@@ -244,7 +248,6 @@ func refreshClaudeStatus(s *session.Session, modTime time.Time) {
 func applyClaudeStatus(s *session.Session, stop string, modTime time.Time) {
 	s.Status, s.CurrentState = claudeCurrentState(stop, modTime)
 	s.Meta["current_state_source"] = claudeCurrentStateSource(stop, modTime)
-	s.CurrentState = session.StatusLabel(*s)
 }
 
 // resolveProjectRoot returns the git repo root containing dir, or dir itself
@@ -282,139 +285,294 @@ func findGitRoot(dir string) string {
 	}
 }
 
-func parseClaudeTranscript(transcript shared.TranscriptFile) session.Session {
-	sessionID := sessionIDFromPath(transcript.Path)
-	project := transcript.Project
-	if project == "" {
-		project = "unknown"
+func resumeClaudeTranscript(
+	transcript shared.TranscriptFile,
+	prev []byte,
+	keepCheckpoint bool,
+) (session.Session, []byte, bool) {
+	file, err := os.Open(transcript.Path)
+	if err != nil {
+		return session.Session{}, nil, false
+	}
+	defer func() { _ = file.Close() }()
+
+	st, ok := resumeState(file, prev)
+	if !ok {
+		st = transcriptState{Usage: make(map[string]tokenUsage)}
+	}
+	if _, err := file.Seek(st.Offset, io.SeekStart); err != nil {
+		return session.Session{}, nil, false
 	}
 
+	fileID := sessionIDFromPath(transcript.Path)
+	lines := newLineReader(file)
+	for {
+		line, n, complete, err := lines.next()
+		if complete {
+			st.apply(line, fileID)
+			st.Offset += int64(n)
+			continue
+		}
+		if !errors.Is(err, io.EOF) {
+			return session.Session{}, nil, false
+		}
+		// Count a valid tail for this result, but checkpoint before it so
+		// the next poll can reread it when the writer finishes the line.
+		var state []byte
+		if keepCheckpoint {
+			state = st.checkpoint(file)
+		}
+		st.apply(line, fileID)
+		return st.session(transcript, fileID), state, true
+	}
+}
+
+// resumeMinBytes keeps resume state out of the cache for the many small
+// transcripts, which are cheaper to reread than to store state for.
+var resumeMinBytes int64 = 1 << 20
+
+// ponytail: check the prefix and assume a growing Claude transcript is
+// append-only. A rewrite that grows the file and keeps the prefix can go
+// undetected; validate more of the prior content if Claude starts doing that.
+const headBytes = 4096
+
+// transcriptState is everything the session is derived from, as of Offset.
+type transcriptState struct {
+	Offset   int64  `json:"offset"`
+	HeadHash uint64 `json:"head_hash"`
+
+	SessionID    string    `json:"session_id"`
+	Slug         string    `json:"slug"`
+	Model        string    `json:"model"`
+	Cwd          string    `json:"cwd"`
+	Branch       string    `json:"branch"`
+	FirstSummary string    `json:"first_summary"`
+	StartedAt    time.Time `json:"started_at"`
+	EndedAt      time.Time `json:"ended_at"`
+	StopReason   string    `json:"stop_reason"`
+	// ponytail: keep exact usage by message ID; move it to per-message
+	// cache rows if serializing this map starts to dominate polls.
+	Usage     map[string]tokenUsage `json:"usage"`
+	Anonymous tokenUsage            `json:"anonymous"`
+}
+
+type tokenUsage struct {
+	In  int `json:"in"`
+	Out int `json:"out"`
+}
+
+// resumeState decodes prev and checks the file is still the one it describes:
+// no shorter than what was read, and starting with the same bytes.
+func resumeState(file *os.File, prev []byte) (transcriptState, bool) {
+	if len(prev) == 0 {
+		return transcriptState{}, false
+	}
+	var st transcriptState
+	if err := json.Unmarshal(prev, &st); err != nil || st.Offset <= 0 || st.Usage == nil {
+		return transcriptState{}, false
+	}
+	info, err := file.Stat()
+	if err != nil || info.Size() < st.Offset {
+		return transcriptState{}, false
+	}
+	if hash, err := headFingerprint(file, st.Offset); err != nil || hash != st.HeadHash {
+		return transcriptState{}, false
+	}
+	return st, true
+}
+
+func headFingerprint(file *os.File, offset int64) (uint64, error) {
+	buf := make([]byte, min(offset, headBytes))
+	if _, err := file.ReadAt(buf, 0); err != nil {
+		return 0, err
+	}
+	h := fnv.New64a()
+	_, _ = h.Write(buf)
+	return h.Sum64(), nil
+}
+
+func (st *transcriptState) checkpoint(file *os.File) []byte {
+	if st.Offset <= 0 || st.Offset < resumeMinBytes {
+		return nil
+	}
+	hash, err := headFingerprint(file, st.Offset)
+	if err != nil {
+		return nil
+	}
+	st.HeadHash = hash
+	state, _ := json.Marshal(st)
+	return state
+}
+
+// apply folds one transcript line into the state. Message content is decoded
+// only while the first prompt is still missing: tool results make up most of
+// a long transcript and nothing else needs them.
+func (st *transcriptState) apply(raw []byte, fileID string) {
+	if len(raw) == 0 {
+		return
+	}
+	var line claudeLine
+	if err := json.Unmarshal(raw, &line); err != nil {
+		return
+	}
+
+	if ts := parseTimestamp(line.Timestamp); !ts.IsZero() {
+		if st.StartedAt.IsZero() || ts.Before(st.StartedAt) {
+			st.StartedAt = ts
+		}
+		if st.EndedAt.IsZero() || ts.After(st.EndedAt) {
+			st.EndedAt = ts
+		}
+	}
+
+	if line.SessionID != "" && (st.SessionID == "" || st.SessionID == fileID) {
+		st.SessionID = line.SessionID
+	}
+	if line.Slug != "" {
+		st.Slug = line.Slug
+	}
+	if line.Version != "" {
+		st.Model = line.Version
+	}
+	if line.Cwd != "" {
+		st.Cwd = line.Cwd
+	}
+	if line.GitBranch != "" {
+		st.Branch = line.GitBranch
+	}
+
+	msg := line.Message
+	if line.Type == "user" && msg != nil && msg.Role == "user" && st.FirstSummary == "" {
+		if text := messageText(raw); text != "" {
+			st.FirstSummary = summarizeUserMessage(text)
+		}
+	}
+
+	if line.Type == "assistant" && msg != nil {
+		if msg.Model != "" {
+			st.Model = msg.Model
+		}
+		if msg.StopReason != "" {
+			st.StopReason = msg.StopReason
+		}
+		if msg.Usage != nil {
+			usage := tokenUsage{In: msg.Usage.totalInput(), Out: msg.Usage.OutputTokens}
+			if msg.ID == "" {
+				st.Anonymous.In += usage.In
+				st.Anonymous.Out += usage.Out
+			} else {
+				st.Usage[msg.ID] = usage
+			}
+		}
+	}
+}
+
+func (st *transcriptState) session(
+	transcript shared.TranscriptFile,
+	fileID string,
+) session.Session {
 	s := session.Session{
-		ID:             sessionID,
-		Slug:           sessionID,
+		ID:             st.SessionID,
+		Slug:           st.Slug,
+		Model:          st.Model,
+		Repo:           st.Cwd,
+		Branch:         st.Branch,
 		Tool:           "claude",
-		Project:        project,
-		Status:         string(session.StatusCompleted),
+		Project:        transcript.Project,
 		StartedAt:      transcript.ModTime,
 		EndedAt:        transcript.ModTime,
 		TranscriptPath: transcript.Path,
 		Tags:           []string{"auto-imported"},
+		Meta:           map[string]string{},
 	}
-
-	file, err := os.Open(transcript.Path)
-	if err != nil {
-		return s
+	if s.ID == "" {
+		s.ID = fileID
 	}
-	defer func() { _ = file.Close() }()
-
-	scanner := bufio.NewScanner(file)
-	buf := make([]byte, 0, 64*1024)
-	scanner.Buffer(buf, 2*1024*1024)
-
-	var (
-		firstUserMsg   string
-		startedAt      time.Time
-		endedAt        time.Time
-		lastStopReason string
-		// One API response is split into a line per content block, each
-		// repeating the same usage, so usage is keyed by message ID.
-		usageByMsg = map[string]claudeUsage{}
-		usageOrder []string
-	)
-
-	for scanner.Scan() {
-		var line claudeLine
-		if err := json.Unmarshal(scanner.Bytes(), &line); err != nil {
-			continue
-		}
-
-		if ts := parseTimestamp(line.Timestamp); !ts.IsZero() {
-			if startedAt.IsZero() || ts.Before(startedAt) {
-				startedAt = ts
-			}
-			if endedAt.IsZero() || ts.After(endedAt) {
-				endedAt = ts
-			}
-		}
-
-		if line.SessionID != "" && s.ID == sessionID {
-			s.ID = line.SessionID
-		}
-		if line.Slug != "" {
-			s.Slug = line.Slug
-		}
-		if line.Version != "" {
-			s.Model = line.Version
-		}
-		if line.Cwd != "" {
-			s.Repo = line.Cwd
-		}
-		if line.GitBranch != "" {
-			s.Branch = line.GitBranch
-		}
-
-		if line.Type == "user" && line.Message != nil && line.Message.Role == "user" &&
-			firstUserMsg == "" {
-			firstUserMsg = extractTextContent(line.Message.Content)
-		}
-
-		if line.Type == "assistant" && line.Message != nil {
-			if line.Message.Model != "" {
-				s.Model = line.Message.Model
-			}
-			if line.Message.StopReason != "" {
-				lastStopReason = line.Message.StopReason
-			}
-			if line.Message.Usage != nil {
-				id := line.Message.ID
-				if id == "" {
-					id = strconv.Itoa(len(usageOrder))
-				}
-				if _, seen := usageByMsg[id]; !seen {
-					usageOrder = append(usageOrder, id)
-				}
-				usageByMsg[id] = *line.Message.Usage
-			}
-		}
+	if s.Slug == "" {
+		s.Slug = fileID
 	}
-
-	if !startedAt.IsZero() {
-		s.StartedAt = startedAt
+	if !st.StartedAt.IsZero() {
+		s.StartedAt = st.StartedAt
 	}
-	if !endedAt.IsZero() {
-		s.EndedAt = endedAt
+	if !st.EndedAt.IsZero() {
+		s.EndedAt = st.EndedAt
 	}
-	for _, id := range usageOrder {
-		u := usageByMsg[id]
-		s.TokensIn += u.totalInput()
-		s.TokensOut += u.OutputTokens
+	s.TokensIn, s.TokensOut = st.Anonymous.In, st.Anonymous.Out
+	for _, u := range st.Usage {
+		s.TokensIn += u.In
+		s.TokensOut += u.Out
 	}
 
 	// Use cwd for project name — it's the actual path, not slug-encoded.
 	if s.Repo != "" {
 		s.Project = s.Repo
+	} else if s.Project == "" {
+		s.Project = "unknown"
 	}
 
-	if firstUserMsg != "" {
-		s.Summary = summarizeUserMessage(firstUserMsg)
-	} else {
+	s.Summary = st.FirstSummary
+	if s.Summary == "" {
 		s.Summary = "Imported session"
 	}
 
-	s.Meta = map[string]string{}
 	if s.Model != "" {
 		s.Meta["model"] = s.Model
 	}
-	if lastStopReason != "" {
-		s.Meta["stop_reason"] = lastStopReason
+	if st.StopReason != "" {
+		s.Meta["stop_reason"] = st.StopReason
 	}
 	if s.Branch != "" {
 		s.Meta["branch"] = s.Branch
 	}
 
-	applyClaudeStatus(&s, lastStopReason, transcript.ModTime)
-
+	applyClaudeStatus(&s, st.StopReason, transcript.ModTime)
 	return s
+}
+
+// maxLineBytes bounds the memory one transcript line can take. Longer lines
+// are skipped, and reading carries on after them.
+var maxLineBytes = 64 << 20
+
+type lineReader struct {
+	r   *bufio.Reader
+	buf []byte
+}
+
+func newLineReader(r io.Reader) *lineReader {
+	return &lineReader{r: bufio.NewReaderSize(r, 64<<10)}
+}
+
+// next returns the next line without its newline, the bytes it took up in the
+// file, and whether it ended in a newline. An overlong line comes back empty.
+// The line is only valid until the next call.
+func (lr *lineReader) next() (line []byte, n int, complete bool, err error) {
+	lr.buf = lr.buf[:0]
+	overlong := false
+	for {
+		chunk, err := lr.r.ReadSlice('\n')
+		n += len(chunk)
+		if err == nil {
+			chunk = chunk[:len(chunk)-1]
+			if n == len(chunk)+1 && len(chunk) <= maxLineBytes {
+				return chunk, n, true, nil
+			}
+		}
+		if !overlong && len(lr.buf)+len(chunk) > maxLineBytes {
+			overlong = true
+			lr.buf = lr.buf[:0]
+		}
+		if !overlong {
+			lr.buf = append(lr.buf, chunk...)
+		}
+		switch {
+		case errors.Is(err, bufio.ErrBufferFull):
+			continue
+		case err == nil:
+			return lr.buf, n, true, nil
+		default:
+			return lr.buf, n, false, err
+		}
+	}
 }
 
 func claudeCurrentState(lastStopReason string, modTime time.Time) (string, string) {
@@ -447,6 +605,14 @@ func claudeCurrentStateSource(lastStopReason string, modTime time.Time) string {
 		return "transcript.modtime heuristic"
 	}
 	return "transcript complete"
+}
+
+func messageText(raw []byte) string {
+	var line claudeContentLine
+	if json.Unmarshal(raw, &line) != nil {
+		return ""
+	}
+	return extractTextContent(line.Message.Content)
 }
 
 func extractTextContent(content any) string {
