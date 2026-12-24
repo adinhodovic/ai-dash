@@ -151,6 +151,119 @@ func TestLoadFromDB(t *testing.T) {
 	}
 }
 
+func TestLoadFromDBV2(t *testing.T) {
+	dbFile := createTestDB(t)
+	db, err := sql.Open("sqlite", dbFile)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	createV2Tables(t, db)
+
+	now := time.Now().UnixMilli()
+	_, err = db.Exec(`
+		INSERT INTO session_v2 (
+			id, parent_id, slug, directory, title, version,
+			summary_additions, summary_deletions, summary_files, model,
+			tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write,
+			time_created, time_updated
+		) VALUES
+			('ses_test123', NULL, 'cool-slug', '/home/user/myproject', 'Updated in V2', '2.4.6',
+			 0, 0, 0, '{"id":"legacy-model"}', 1, 2, 3, 4, 5, ?, ?),
+			('ses_v2mini', NULL, 'mini-slug', '/home/user/miniproject', NULL, '2.4.6',
+			 0, 0, 0, '{"id":"k3.1-pro"}', 400, 90, 30, 5000, 700, ?, ?)
+	`, now, now+1000, now+2000, now+3000)
+	if err != nil {
+		t.Fatalf("insert v2 sessions: %v", err)
+	}
+
+	_, err = db.Exec(`
+		INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data)
+		VALUES
+			('msg_v2user', 'ses_v2mini', 'user', 1, ?, ?, '{"time":{"created":1}}'),
+			('msg_v2assistant', 'ses_v2mini', 'assistant', 2, ?, ?,
+			 '{"finish":"stop","time":{"created":1,"completed":2}}')
+	`, now+2000, now+2000, now+3000, now+3000)
+	if err != nil {
+		t.Fatalf("insert v2 messages: %v", err)
+	}
+
+	_, err = db.Exec(`
+		INSERT INTO session_part (message_id, session_id, ordinal, type, time_created, time_updated, data)
+		VALUES ('msg_v2assistant', 'ses_v2mini', 0, 'text', ?, ?, '{"type":"text"}')
+	`, now+3000, now+3000)
+	if err != nil {
+		t.Fatalf("insert v2 part: %v", err)
+	}
+
+	sessions := loadFromDB(dbFile)
+	if len(sessions) != 2 {
+		t.Fatalf("expected 2 deduplicated sessions, got %d", len(sessions))
+	}
+
+	mini := sessions[0]
+	if mini.ID != "ses_v2mini" {
+		t.Errorf("first session = %q, want ses_v2mini", mini.ID)
+	}
+	if mini.Project != "/home/user/miniproject" {
+		t.Errorf("project = %q, want /home/user/miniproject", mini.Project)
+	}
+	if mini.Summary != "" {
+		t.Errorf("summary = %q, want empty for a NULL V2 title", mini.Summary)
+	}
+	if mini.Model != "k3.1-pro" {
+		t.Errorf("model = %q, want k3.1-pro", mini.Model)
+	}
+	if mini.TokensIn != 400+5000+700 || mini.TokensOut != 90+30 {
+		t.Errorf("tokens = %d/%d, want 6100/120", mini.TokensIn, mini.TokensOut)
+	}
+	if mini.Status != "active" || mini.CurrentState != "waiting" {
+		t.Errorf("state = %s/%s, want active/waiting", mini.Status, mini.CurrentState)
+	}
+
+	migrated := sessions[1]
+	if migrated.ID != "ses_test123" || migrated.Summary != "Updated in V2" {
+		t.Errorf(
+			"migrated session = %q/%q, want ses_test123/Updated in V2",
+			migrated.ID,
+			migrated.Summary,
+		)
+	}
+	if migrated.Model != "legacy-model" {
+		t.Errorf("migrated model = %q, want legacy-model", migrated.Model)
+	}
+}
+
+func TestLoadFromDBV2Only(t *testing.T) {
+	dbFile := filepath.Join(t.TempDir(), "opencode.db")
+	db, err := sql.Open("sqlite", dbFile)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	createV2Tables(t, db)
+
+	now := time.Now().UnixMilli()
+	_, err = db.Exec(`
+		INSERT INTO session_v2 (id, slug, directory, title, version, time_created, time_updated)
+		VALUES ('ses_v2only', 'v2-only', '/home/user/v2only', NULL, '2.4.6', ?, ?)
+	`, now, now)
+	if err != nil {
+		t.Fatalf("insert v2 session: %v", err)
+	}
+
+	sessions := loadFromDB(dbFile)
+	if len(sessions) != 1 {
+		t.Fatalf("expected 1 V2 session without legacy tables, got %d", len(sessions))
+	}
+	if sessions[0].ID != "ses_v2only" {
+		t.Errorf("id = %q, want ses_v2only", sessions[0].ID)
+	}
+	if sessions[0].Model != "2.4.6" {
+		t.Errorf("model = %q, want version fallback 2.4.6", sessions[0].Model)
+	}
+}
+
 func TestOpenCodeStatus(t *testing.T) {
 	tests := []struct {
 		name            string
@@ -348,5 +461,57 @@ func TestPromptArgs(t *testing.T) {
 	want := []string{"--prompt", `'it'"'"'s done'`}
 	if len(args) != 2 || args[0] != want[0] || args[1] != want[1] {
 		t.Errorf("PromptArgs = %v, want %v", args, want)
+	}
+}
+
+func createV2Tables(t *testing.T, db *sql.DB) {
+	t.Helper()
+	_, err := db.Exec(`CREATE TABLE session_v2 (
+		id TEXT PRIMARY KEY,
+		parent_id TEXT,
+		slug TEXT NOT NULL,
+		directory TEXT NOT NULL,
+		title TEXT,
+		version TEXT NOT NULL,
+		summary_additions INTEGER,
+		summary_deletions INTEGER,
+		summary_files INTEGER,
+		model TEXT,
+		tokens_input INTEGER DEFAULT 0 NOT NULL,
+		tokens_output INTEGER DEFAULT 0 NOT NULL,
+		tokens_reasoning INTEGER DEFAULT 0 NOT NULL,
+		tokens_cache_read INTEGER DEFAULT 0 NOT NULL,
+		tokens_cache_write INTEGER DEFAULT 0 NOT NULL,
+		time_created INTEGER NOT NULL,
+		time_updated INTEGER NOT NULL
+	)`)
+	if err != nil {
+		t.Fatalf("create v2 session table: %v", err)
+	}
+
+	_, err = db.Exec(`CREATE TABLE session_message (
+		id TEXT PRIMARY KEY,
+		session_id TEXT NOT NULL,
+		type TEXT NOT NULL,
+		seq INTEGER NOT NULL,
+		time_created INTEGER NOT NULL,
+		time_updated INTEGER NOT NULL,
+		data TEXT NOT NULL
+	)`)
+	if err != nil {
+		t.Fatalf("create v2 message table: %v", err)
+	}
+
+	_, err = db.Exec(`CREATE TABLE session_part (
+		message_id TEXT NOT NULL,
+		session_id TEXT NOT NULL,
+		ordinal INTEGER NOT NULL,
+		type TEXT NOT NULL,
+		time_created INTEGER NOT NULL,
+		time_updated INTEGER NOT NULL,
+		data TEXT NOT NULL
+	)`)
+	if err != nil {
+		t.Fatalf("create v2 part table: %v", err)
 	}
 }

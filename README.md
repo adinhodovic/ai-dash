@@ -6,7 +6,7 @@ A terminal UI for browsing coding sessions across multiple tools from local tran
 
 ## What it does
 
-- Parses Claude Code JSONL transcripts, Codex session logs, OpenCode's SQLite database, and pi session JSONL files
+- Parses Claude Code JSONL transcripts, Codex session logs, OpenCode's legacy and V2 SQLite tables, and pi session JSONL files
 - Fuzzy search across sessions, live as you type
 - Filter by tool, project, or date range
 - Sort per table (last active, tool, project, summary)
@@ -219,7 +219,7 @@ Only official provider files are supported:
 
 - Claude Code transcripts
 - Codex session JSONL files
-- OpenCode SQLite database
+- OpenCode SQLite database (legacy and V2 tables)
 - pi session JSONL files
 
 Do not add generic or custom session JSON loaders.
