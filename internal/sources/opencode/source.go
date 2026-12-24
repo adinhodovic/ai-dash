@@ -178,35 +178,82 @@ func loadFromDB(path string) []session.Session {
 		ORDER BY s.time_updated DESC
 	`)
 	if err != nil {
-		return nil
+		return loadV2Sessions(db)
 	}
 	defer func() { _ = rows.Close() }()
 
 	var sessions []session.Session
 	for rows.Next() {
-		var (
-			id, parentID, slug, dir, title, version, modelID string
-			latestRole, latestFinish, latestError            string
-			lastCompletedFinish                              string
-			latestPartType, latestPartStatus                 string
-			additions, deletions, files                      int
-			tokensIn, tokensOut                              int
-			created, updated, latestCompleted                int64
-		)
-		if err := rows.Scan(
-			&id, &parentID, &slug, &dir, &title, &version,
-			&additions, &deletions, &files,
-			&created, &updated, &modelID,
-			&latestRole, &latestFinish, &latestCompleted, &latestError, &lastCompletedFinish,
-			&latestPartType, &latestPartStatus,
-			&tokensIn, &tokensOut,
-		); err != nil {
+		s, err := scanSession(rows)
+		if err != nil {
 			continue
 		}
-		startedAt := time.UnixMilli(created)
-		endedAt := time.UnixMilli(updated)
-		status, currentState := openCodeStatus(
-			endedAt,
+		sessions = append(sessions, s)
+	}
+
+	byID := make(map[string]int, len(sessions))
+	for i, s := range sessions {
+		byID[s.ID] = i
+	}
+	for _, s := range loadV2Sessions(db) {
+		if i, ok := byID[s.ID]; ok {
+			sessions[i] = s
+			continue
+		}
+		byID[s.ID] = len(sessions)
+		sessions = append(sessions, s)
+	}
+	session.SortBy(sessions, session.SortUpdated, true)
+	return sessions
+}
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanSession(row rowScanner) (session.Session, error) {
+	var (
+		id, parentID, slug, dir, title, version, modelID string
+		latestRole, latestFinish, latestError            string
+		lastCompletedFinish                              string
+		latestPartType, latestPartStatus                 string
+		additions, deletions, files                      int
+		tokensIn, tokensOut                              int
+		created, updated, latestCompleted                int64
+	)
+	if err := row.Scan(
+		&id, &parentID, &slug, &dir, &title, &version,
+		&additions, &deletions, &files,
+		&created, &updated, &modelID,
+		&latestRole, &latestFinish, &latestCompleted, &latestError, &lastCompletedFinish,
+		&latestPartType, &latestPartStatus,
+		&tokensIn, &tokensOut,
+	); err != nil {
+		return session.Session{}, err
+	}
+	startedAt := time.UnixMilli(created)
+	endedAt := time.UnixMilli(updated)
+	status, currentState := openCodeStatus(
+		endedAt,
+		latestRole,
+		latestFinish,
+		latestCompleted,
+		latestError,
+		lastCompletedFinish,
+		latestPartType,
+		latestPartStatus,
+	)
+
+	model := modelID
+	if model == "" {
+		model = version
+	}
+
+	meta := map[string]string{
+		"app_version": version,
+	}
+	if currentState != "" {
+		meta["current_state_source"] = openCodeStatusSource(
 			latestRole,
 			latestFinish,
 			latestCompleted,
@@ -215,50 +262,29 @@ func loadFromDB(path string) []session.Session {
 			latestPartType,
 			latestPartStatus,
 		)
-
-		model := modelID
-		if model == "" {
-			model = version
-		}
-
-		meta := map[string]string{
-			"app_version": version,
-		}
-		if currentState != "" {
-			meta["current_state_source"] = openCodeStatusSource(
-				latestRole,
-				latestFinish,
-				latestCompleted,
-				latestError,
-				lastCompletedFinish,
-				latestPartType,
-				latestPartStatus,
-			)
-		}
-		if additions+deletions > 0 {
-			meta["changes"] = fmt.Sprintf("+%d -%d in %d files", additions, deletions, files)
-		}
-
-		sessions = append(sessions, session.Session{
-			ID:           id,
-			ParentID:     parentID,
-			Slug:         slug,
-			Tool:         "opencode",
-			Project:      dir,
-			Repo:         dir,
-			Status:       status,
-			CurrentState: currentState,
-			StartedAt:    startedAt,
-			EndedAt:      endedAt,
-			Model:        model,
-			Summary:      title,
-			TokensIn:     tokensIn,
-			TokensOut:    tokensOut,
-			Tags:         []string{"opencode"},
-			Meta:         meta,
-		})
 	}
-	return sessions
+	if additions+deletions > 0 {
+		meta["changes"] = fmt.Sprintf("+%d -%d in %d files", additions, deletions, files)
+	}
+
+	return session.Session{
+		ID:           id,
+		ParentID:     parentID,
+		Slug:         slug,
+		Tool:         "opencode",
+		Project:      dir,
+		Repo:         dir,
+		Status:       status,
+		CurrentState: currentState,
+		StartedAt:    startedAt,
+		EndedAt:      endedAt,
+		Model:        model,
+		Summary:      title,
+		TokensIn:     tokensIn,
+		TokensOut:    tokensOut,
+		Tags:         []string{"opencode"},
+		Meta:         meta,
+	}, nil
 }
 
 func openCodeStatus(
@@ -269,7 +295,7 @@ func openCodeStatus(
 	lastCompletedFinish string,
 	latestPartType, latestPartStatus string,
 ) (string, string) {
-	if latestError == "MessageAbortedError" {
+	if latestError == "MessageAbortedError" || latestError == "aborted" {
 		return string(session.StatusAborted), string(session.StateAborted)
 	}
 	if latestRole == "assistant" && latestCompleted == 0 {
@@ -311,6 +337,9 @@ func openCodeStatusSource(
 ) string {
 	if latestError == "MessageAbortedError" {
 		return "message.error.name=MessageAbortedError"
+	}
+	if latestError == "aborted" {
+		return "message.error.type=aborted"
 	}
 	if latestRole == "assistant" && latestCompleted == 0 {
 		if latestPartType == "tool" && latestPartStatus == "running" {
