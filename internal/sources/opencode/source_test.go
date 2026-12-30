@@ -388,6 +388,43 @@ func TestResumeArgsNoDir(t *testing.T) {
 	}
 }
 
+func TestResumeArgsMini(t *testing.T) {
+	tests := []struct {
+		name string
+		dir  string
+		want []string
+	}{
+		{
+			"with dir",
+			"/home/user/project",
+			[]string{
+				"cd", "'/home/user/project'", "&&", "opencode-mini", "-s",
+				"'ses_c0ef748f8e2c0356953ffe1c'",
+			},
+		},
+		{
+			"no dir",
+			"",
+			[]string{"opencode-mini", "-s", "'ses_c0ef748f8e2c0356953ffe1c'"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			args := New(config.Config{}).ResumeArgs(
+				"ses_c0ef748f8e2c0356953ffe1c", tt.dir,
+			)
+			if len(args) != len(tt.want) {
+				t.Fatalf("args = %v, want %v", args, tt.want)
+			}
+			for i := range tt.want {
+				if args[i] != tt.want[i] {
+					t.Errorf("arg[%d] = %q, want %q", i, args[i], tt.want[i])
+				}
+			}
+		})
+	}
+}
+
 func TestDbPathConfigOverride(t *testing.T) {
 	s := New(config.Config{OpencodePath: "/custom/path.db"})
 	if got := s.dbPath(); got != "/custom/path.db" {

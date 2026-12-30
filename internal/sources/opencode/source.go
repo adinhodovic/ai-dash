@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -39,10 +40,28 @@ func (s Source) Discover() (shared.Result, error) {
 
 func (Source) ResumeArgs(sessionID, projectDir string) []string {
 	q := shared.ShellQuote
-	if projectDir != "" {
-		return []string{"cd", q(projectDir), "&&", "opencode", "-s", q(sessionID)}
+	command := "opencode"
+	if isMiniSession(sessionID) {
+		command = "opencode-mini"
 	}
-	return []string{"opencode", "-s", q(sessionID)}
+	if projectDir != "" {
+		return []string{"cd", q(projectDir), "&&", command, "-s", q(sessionID)}
+	}
+	return []string{command, "-s", q(sessionID)}
+}
+
+// isMiniSession reports whether sessionID was minted by the OpenCode Mini launcher.
+func isMiniSession(sessionID string) bool {
+	suffix, ok := strings.CutPrefix(sessionID, "ses_")
+	if !ok || len(suffix) != 24 {
+		return false
+	}
+	for _, char := range suffix {
+		if !strings.ContainsRune("0123456789abcdef", char) {
+			return false
+		}
+	}
+	return true
 }
 
 func (Source) NewSessionArgs(projectDir string) []string {
